@@ -14,12 +14,15 @@ import com.mongodb.client.model.Projections;
 import com.mongodb.client.model.Sorts;
 import com.mongodb.client.model.Updates;
 import org.bson.Document;
+import org.bson.conversions.Bson;
 import org.bson.types.ObjectId;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Scanner;
 
 public class SistemaCampeonato {
@@ -70,6 +73,7 @@ public class SistemaCampeonato {
                 System.out.println(" 12. Equipes Inscritas");
                 System.out.println(" 13. Financeiro (Faturamento por Equipe)");
                 System.out.println(" 14. Histórico e Classificação dos Campeonatos");
+                System.out.println(" 15. Tabela de Classificação de um Campeonato");
                 System.out.println("\n  0. Sair");
                 System.out.println("==================================================");
                 System.out.print("Escolha uma opção: ");
@@ -110,6 +114,7 @@ public class SistemaCampeonato {
             case 12: relatorioEquipesInscritas(); break;
             case 13: relatorioFinanceiroParticipacao(); break;
             case 14: relatorioHistoricoCampeonatos(); break;
+            case 15: relatorioTabelaCampeonato(); break;
             case 0:
                 limparTela();
                 System.out.println("Saindo do sistema. Até logo!");
@@ -125,14 +130,12 @@ public class SistemaCampeonato {
             mongoClient = MongoClients.create(MONGO_URI);
             database = mongoClient.getDatabase(NOME_BANCO);
 
-            // Testa conectividade com o servidor MongoDB
             database.runCommand(new Document("ping", 1));
 
             colEquipes = database.getCollection("equipes");
             colCampeonatos = database.getCollection("campeonatos");
             colPartidas = database.getCollection("partidas");
 
-            // Garante os mesmos índices criados pelo script init_db.js
             colEquipes.createIndex(
                     Indexes.ascending("tag"),
                     new IndexOptions()
@@ -200,6 +203,19 @@ public class SistemaCampeonato {
                 Filters.and(
                         Filters.eq("_id", idCamp),
                         Filters.eq("inscricoes.id_equipe", idEquipe)
+                )
+        );
+        return count > 0;
+    }
+
+    private static boolean campeonatoPossuiResultados(ObjectId idCamp) {
+        long count = colCampeonatos.countDocuments(
+                Filters.and(
+                        Filters.eq("_id", idCamp),
+                        Filters.or(
+                                Filters.gt("inscricoes.colocacao", 0),
+                                Filters.gt("inscricoes.premiacao_recebida", 0.0)
+                        )
                 )
         );
         return count > 0;
@@ -313,7 +329,6 @@ public class SistemaCampeonato {
             return;
         }
 
-        // Integridade referencial na camada de aplicação
         long vinculosInscricao = colCampeonatos.countDocuments(Filters.eq("inscricoes.id_equipe", id));
         long vinculosPartida = colPartidas.countDocuments(
                 Filters.or(
@@ -471,6 +486,12 @@ public class SistemaCampeonato {
             return;
         }
 
+        if (campeonatoPossuiResultados(idCamp)) {
+            System.out.println("\nERRO: Este campeonato já possui colocações ou premiações registradas e não aceita novas inscrições!");
+            pausarParaContinuar();
+            return;
+        }
+
         if (verificarInscricao(idCamp, idEquipe)) {
             System.out.println("\nA equipe já está inscrita neste campeonato.");
             pausarParaContinuar();
@@ -606,7 +627,6 @@ public class SistemaCampeonato {
                 return;
             }
 
-            // Validação de posição duplicada e orçamento global em um único percurso
             double totalJaDistribuido = 0.0;
             for (Document insc : inscricoes) {
                 ObjectId outraEquipeId = insc.getObjectId("id_equipe");
@@ -648,13 +668,13 @@ public class SistemaCampeonato {
         pausarParaContinuar();
     }
 
-    // ==================== RELATÓRIOS (AGGREGATION PIPELINES) ====================
+    // ==================== RELATÓRIOS ====================
 
     private static void relatorioEquipesInscritas() {
         limparTela();
         System.out.println("--- RELATÓRIO 1: EQUIPES INSCRITAS POR TORNEIO ---");
 
-        List<org.bson.conversions.Bson> pipeline = Arrays.asList(
+        List<Bson> pipeline = Arrays.asList(
                 Aggregates.unwind("$inscricoes"),
                 Aggregates.lookup("equipes", "inscricoes.id_equipe", "_id", "equipe"),
                 Aggregates.unwind("$equipe"),
@@ -685,7 +705,7 @@ public class SistemaCampeonato {
         limparTela();
         System.out.println("--- RELATÓRIO 2: FINANCEIRO DE EQUIPES (FATURAMENTO) ---");
 
-        List<org.bson.conversions.Bson> pipeline = Arrays.asList(
+        List<Bson> pipeline = Arrays.asList(
                 Aggregates.unwind("$inscricoes"),
                 Aggregates.group(
                         "$inscricoes.id_equipe",
@@ -727,7 +747,7 @@ public class SistemaCampeonato {
                 "$inscricoes.colocacao"
         ));
 
-        List<org.bson.conversions.Bson> pipeline = Arrays.asList(
+        List<Bson> pipeline = Arrays.asList(
                 Aggregates.unwind("$inscricoes"),
                 Aggregates.lookup("equipes", "inscricoes.id_equipe", "_id", "equipe"),
                 Aggregates.unwind("$equipe"),
@@ -768,5 +788,121 @@ public class SistemaCampeonato {
         }
         if (!encontrou) System.out.println("\nNenhum dado de campeonato encontrado.");
         pausarParaContinuar();
+    }
+
+    private static void relatorioTabelaCampeonato() {
+        limparTela();
+        System.out.println("--- RELATÓRIO 4: TABELA DE CLASSIFICAÇÃO DO CAMPEONATO ---");
+        renderizarTabelaCampeonatos();
+        System.out.println("--------------------------------------------------");
+        System.out.print("Digite o NOME do Campeonato: ");
+        ObjectId idCamp = buscarIdCampeonatoPorNome(scanner.nextLine().trim());
+
+        if (idCamp == null) {
+            System.out.println("\nCampeonato não encontrado.");
+            pausarParaContinuar();
+            return;
+        }
+
+        Document camp = colCampeonatos.find(Filters.eq("_id", idCamp)).first();
+        List<Document> inscricoes = camp != null ? camp.getList("inscricoes", Document.class) : null;
+
+        if (inscricoes == null || inscricoes.isEmpty()) {
+            System.out.println("\nNão há equipes inscritas neste campeonato.");
+            pausarParaContinuar();
+            return;
+        }
+
+        List<ObjectId> idsEquipes = new ArrayList<>();
+        for (Document insc : inscricoes) {
+            ObjectId idEq = insc.getObjectId("id_equipe");
+            if (idEq != null) idsEquipes.add(idEq);
+        }
+
+        Map<ObjectId, LinhaTabela> tabela = new HashMap<>();
+        for (Document eq : colEquipes.find(Filters.in("_id", idsEquipes))) {
+            tabela.put(eq.getObjectId("_id"), new LinhaTabela(eq.getString("nome"), eq.getString("tag")));
+        }
+
+        if (tabela.isEmpty()) {
+            System.out.println("\nNão há equipes cadastradas para este campeonato.");
+            pausarParaContinuar();
+            return;
+        }
+
+        for (Document partida : colPartidas.find(Filters.eq("id_campeonato", idCamp))) {
+            Document eqA = partida.get("equipe_a", Document.class);
+            Document eqB = partida.get("equipe_b", Document.class);
+            if (eqA == null || eqB == null) continue;
+
+            LinhaTabela linhaA = tabela.get(eqA.getObjectId("id_equipe"));
+            LinhaTabela linhaB = tabela.get(eqB.getObjectId("id_equipe"));
+            if (linhaA == null || linhaB == null) continue;
+
+            int placarA = toInt(eqA.get("placar"));
+            int placarB = toInt(eqB.get("placar"));
+
+            linhaA.jogos++;
+            linhaB.jogos++;
+            linhaA.saldo += (placarA - placarB);
+            linhaB.saldo += (placarB - placarA);
+
+            if (placarA > placarB) {
+                linhaA.vitorias++;
+                linhaA.pontos += 3;
+                linhaB.derrotas++;
+            } else if (placarB > placarA) {
+                linhaB.vitorias++;
+                linhaB.pontos += 3;
+                linhaA.derrotas++;
+            } else {
+                linhaA.empates++;
+                linhaA.pontos += 1;
+                linhaB.empates++;
+                linhaB.pontos += 1;
+            }
+        }
+
+        List<LinhaTabela> classificacao = new ArrayList<>(tabela.values());
+        classificacao.sort((a, b) -> {
+            int cmp = Integer.compare(b.pontos, a.pontos);
+            if (cmp != 0) return cmp;
+            cmp = Integer.compare(b.vitorias, a.vitorias);
+            if (cmp != 0) return cmp;
+            cmp = Integer.compare(b.saldo, a.saldo);
+            if (cmp != 0) return cmp;
+            return a.nome.compareToIgnoreCase(b.nome);
+        });
+
+        System.out.printf("%n🏆 TABELA DE CLASSIFICAÇÃO: %s%n", camp.getString("nome"));
+        System.out.printf("%-4s | %-28s | %3s | %2s | %2s | %2s | %2s | %5s%n",
+                "POS.", "EQUIPE", "PTS", "J", "V", "E", "D", "SALDO");
+        System.out.println("-----+------------------------------+-----+----+----+----+----+------");
+
+        int pos = 1;
+        for (LinhaTabela l : classificacao) {
+            String equipeLabel = l.nome + " [" + l.tag + "]";
+            System.out.printf("%-4s | %-28s | %3d | %2d | %2d | %2d | %2d | %5d%n",
+                    pos + "º", equipeLabel, l.pontos, l.jogos, l.vitorias, l.empates, l.derrotas, l.saldo);
+            pos++;
+        }
+
+        pausarParaContinuar();
+    }
+
+    private static class LinhaTabela {
+        String nome;
+        String tag;
+        int pontos;
+        int jogos;
+        int vitorias;
+        int empates;
+        int derrotas;
+        int saldo;
+
+        LinhaTabela(String nome, String tag) {
+            this.nome = nome;
+            this.tag = tag;
+        }
     }
 }
